@@ -43,3 +43,11 @@ def test_pagination_refuses_a_short_list():
     session = SimpleNamespace(request=Truncating(total=75), user=SimpleNamespace(id=1))
     with pytest.raises(IncompleteListError):
         TidalClient(session).favorite_albums()
+
+
+def test_favourites_date_is_converted_to_utc_iso():
+    from tidal_library_sync.client import to_utc_iso
+
+    assert to_utc_iso("2017-11-14T21:24:31.000+0000") == "2017-11-14T21:24:31.000Z"
+    assert to_utc_iso("2017-11-14T23:24:31.250+0200") == "2017-11-14T21:24:31.250Z"
+    assert to_utc_iso(None) is None

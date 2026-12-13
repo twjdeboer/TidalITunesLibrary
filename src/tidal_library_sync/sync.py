@@ -6,6 +6,9 @@
 * Saved tracks that are not on any saved album are left alone, and no album is ever
   saved because of a track.
 
+Tracks are saved with the album's date added, so they sort next to the album in your
+collection. ``run_backdate`` gives tracks saved before that existed the same date.
+
 Tracks are matched by TIDAL track id. The same song on two albums has two ids, so it
 is saved once per album.
 
@@ -20,6 +23,7 @@ Which albums are looked at:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -197,7 +201,7 @@ def _sync_albums(
             missing.append(t)
 
         if missing and not dry_run:
-            client.add_favorite_tracks([t.id for t in missing])
+            client.add_favorite_tracks([t.id for t in missing], album.added_at)
         if not dry_run:
             state.record_album(album, "synced", tracks, missing, run_id)
         saved_ids.update(t.id for t in missing)
@@ -205,3 +209,65 @@ def _sync_albums(
         report.albums.append(AlbumResult(album, added=missing))
         verb = "would add" if dry_run else "added"
         progress(f"{label}: {verb} {len(missing)} of {len(tracks)} tracks")
+
+
+@dataclass
+class BackdateReport:
+    albums: int = 0
+    tracks: int = 0
+    skipped_unsaved: int = 0  # tracks you unsaved by hand since the sync added them
+
+
+def run_backdate(
+    client: LibraryClient,
+    state: State,
+    *,
+    dry_run: bool = False,
+    pause: float = 0.0,
+    progress: Callable[[str], None] = lambda _msg: None,
+) -> BackdateReport:
+    """Give tracks the sync added the date you saved their album, instead of the sync's.
+
+    TIDAL only takes a date when a track is saved, so each track is unsaved and saved
+    again. Before that, the tracks are marked unfinished in the state; if the run stops
+    half way, the next run saves them again even if they are missing from your tracks.
+    """
+    run_id = state.start_run("backdate", dry_run)
+    report = BackdateReport()
+    try:
+        todo = state.undated_tracks()
+        if not todo:
+            progress("All tracks added by the sync already have their album's date.")
+        else:
+            albums = {a.id: a for a in client.favorite_albums()}
+            saved_ids = {t.id for t in client.favorite_tracks()}
+            for i, (album_id, rows) in enumerate(todo.items(), 1):
+                album = albums.get(album_id)
+                if album is None or not album.added_at:
+                    continue  # unsaved since the last sync; the next sync removes its tracks
+                ids = [t for t, unfinished in rows if unfinished or t in saved_ids]
+                report.skipped_unsaved += len(rows) - len(ids)
+                if not ids:
+                    continue
+                verb = "would date" if dry_run else "dated"
+                if not dry_run:
+                    state.set_date_state(album_id, ids, -1)
+                    client.readd_favorite_tracks(ids, album.added_at)
+                    state.set_date_state(album_id, ids, 1)
+                    time.sleep(pause)  # be gentle: TIDAL penalises bursts of writes
+                report.albums += 1
+                report.tracks += len(ids)
+                progress(
+                    f"[{i}/{len(todo)}] {album.artist} - {album.title}: "
+                    f"{verb} {len(ids)} tracks {album.added_at[:10]}"
+                )
+    except BaseException as e:
+        state.finish_run(
+            run_id,
+            albums_checked=report.albums,
+            tracks_added=report.tracks,
+            error=f"{type(e).__name__}: {e}",
+        )
+        raise
+    state.finish_run(run_id, albums_checked=report.albums, tracks_added=report.tracks)
+    return report

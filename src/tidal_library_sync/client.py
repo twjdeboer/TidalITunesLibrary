@@ -8,9 +8,11 @@ stops the run.
 
 from __future__ import annotations
 
+import json
 import logging
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Protocol
 
 import tidalapi
@@ -20,7 +22,8 @@ from .credentials import SecretStore
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 100  # Most TIDAL collection endpoints cap at 100 items per request.
-ADD_BATCH = 50
+ADD_BATCH = 50  # Max items per add/remove request on the collection API.
+COLLECTION_PATH = "userCollectionTracks/me/relationships/items"
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,9 @@ class Album:
     title: str
     artist: str
     num_tracks: int
+    # When you saved the album, as an ISO 8601 UTC string ("2017-11-14T21:24:31.000Z").
+    # Not part of equality: the same album saved at another time is the same album.
+    added_at: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -44,7 +50,8 @@ class LibraryClient(Protocol):
     def favorite_albums(self) -> list[Album]: ...
     def favorite_tracks(self) -> list[Track]: ...
     def album_tracks(self, album_id: int) -> list[Track]: ...
-    def add_favorite_tracks(self, track_ids: list[int]) -> None: ...
+    def add_favorite_tracks(self, track_ids: list[int], added_at: str | None = None) -> None: ...
+    def readd_favorite_tracks(self, track_ids: list[int], added_at: str) -> None: ...
     def remove_favorite_track(self, track_id: int) -> None: ...
 
 
@@ -88,6 +95,7 @@ class TidalClient:
                     title=a.get("title") or "",
                     artist=(a.get("artist") or {}).get("name") or "",
                     num_tracks=int(a.get("numberOfTracks") or 0),
+                    added_at=to_utc_iso(entry.get("created")),
                 )
             )
         return albums
@@ -103,12 +111,57 @@ class TidalClient:
         except tidalapi.exceptions.ObjectNotFound as e:
             raise AlbumNotFound(album_id) from e
 
-    def add_favorite_tracks(self, track_ids: list[int]) -> None:
-        favorites = self.session.user.favorites
+    def _collection(self, method: str, items: list[dict]) -> dict:
+        """Add to or remove from your saved tracks through TIDAL's collection API.
+
+        Unlike the older favourites API, it lets the client set the date added.
+        """
+        response = self.session.request.request(
+            method,
+            COLLECTION_PATH,
+            params={"countryCode": self.session.country_code},
+            data=json.dumps({"data": items}),
+            headers={
+                "accept": "application/vnd.api+json",
+                "content-type": "application/vnd.api+json",
+            },
+            base_url=self.session.config.openapi_v2_location,
+        )
+        return response.json() if response.content else {}
+
+    def _post(self, batch: list[int], added_at: str | None) -> set[int]:
+        """Save tracks; return the ids TIDAL actually added (not skipped as present)."""
+        meta = {"meta": {"addedAt": added_at}} if added_at else {}
+        body = self._collection("POST", [{"id": str(t), "type": "tracks", **meta} for t in batch])
+        added = {int(d["id"]) for d in body.get("data", [])}
+        skipped = {int(d["id"]): d.get("reason") for d in body.get("meta", {}).get("skipped", [])}
+        unknown = set(batch) - added - {t for t, r in skipped.items() if r == "ALREADY_PRESENT"}
+        if unknown:
+            raise RuntimeError(f"TIDAL did not save tracks {sorted(unknown)}: {skipped}")
+        return added
+
+    def add_favorite_tracks(self, track_ids: list[int], added_at: str | None = None) -> None:
         for i in range(0, len(track_ids), ADD_BATCH):
-            batch = [str(t) for t in track_ids[i : i + ADD_BATCH]]
-            if not favorites.add_track(batch):
-                raise RuntimeError(f"TIDAL refused to save tracks {batch}")
+            self._post(track_ids[i : i + ADD_BATCH], added_at)
+
+    def readd_favorite_tracks(self, track_ids: list[int], added_at: str) -> None:
+        """Unsave and save again with ``added_at`` as the date added.
+
+        TIDAL ignores the date for a track that is already saved, so this is the only
+        way to change it. If saving again fails, it is retried without the date so the
+        track is never left unsaved.
+        """
+        for i in range(0, len(track_ids), ADD_BATCH):
+            batch = track_ids[i : i + ADD_BATCH]
+            self._collection("DELETE", [{"id": str(t), "type": "tracks"} for t in batch])
+            try:
+                added = self._post(batch, added_at)
+            except Exception:
+                log.exception("Saving %s again with a date failed; saving without one", batch)
+                self._post(batch, None)
+                raise
+            if added != set(batch):
+                raise RuntimeError(f"TIDAL kept the old date for {sorted(set(batch) - added)}")
 
     def remove_favorite_track(self, track_id: int) -> None:
         try:
@@ -117,6 +170,21 @@ class TidalClient:
             return  # already gone
         if not ok:
             raise RuntimeError(f"TIDAL refused to unsave track {track_id}")
+
+
+def to_utc_iso(created: str | None) -> str | None:
+    """'2017-11-14T21:24:31.000+0000' (favourites API) -> '2017-11-14T21:24:31.000Z'."""
+    if not created:
+        return None
+    try:
+        ts = datetime.strptime(created, "%Y-%m-%dT%H:%M:%S.%f%z").astimezone(UTC)
+    except ValueError:
+        try:
+            ts = datetime.fromisoformat(created).astimezone(UTC)
+        except ValueError:
+            log.warning("Unexpected date %r from TIDAL; tracks will get today's date", created)
+            return None
+    return ts.strftime("%Y-%m-%dT%H:%M:%S.") + f"{ts.microsecond // 1000:03d}Z"
 
 
 def _track(t: dict) -> Track:

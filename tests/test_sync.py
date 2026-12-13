@@ -2,7 +2,7 @@ import pytest
 
 from tidal_library_sync.client import Album, AlbumNotFound, Track
 from tidal_library_sync.state import State
-from tidal_library_sync.sync import MassRemovalRefused, run_sync
+from tidal_library_sync.sync import MassRemovalRefused, run_backdate, run_sync
 
 
 class FakeClient:
@@ -13,6 +13,8 @@ class FakeClient:
         self.favorite_track_calls = 0
         self.gone: set[int] = set()
         self.removed: list[int] = []
+        self.dates: dict[int, str | None] = {}  # track id -> date added on TIDAL
+        self.fail_readd = False
 
     def favorite_albums(self):
         return list(self.albums)
@@ -27,9 +29,18 @@ class FakeClient:
             raise AlbumNotFound(album_id)
         return next(t for a, t in self.albums.items() if a.id == album_id)
 
-    def add_favorite_tracks(self, track_ids):
+    def add_favorite_tracks(self, track_ids, added_at=None):
         by_id = {t.id: t for ts in self.albums.values() for t in ts}
-        self.saved.extend(by_id[i] for i in track_ids)
+        for i in track_ids:
+            if i not in self.saved_ids():
+                self.saved.append(by_id[i])
+                self.dates[i] = added_at or "now"
+
+    def readd_favorite_tracks(self, track_ids, added_at):
+        self.saved = [t for t in self.saved if t.id not in track_ids]
+        if self.fail_readd:
+            raise RuntimeError("network")
+        self.add_favorite_tracks(track_ids, added_at)
 
     def remove_favorite_track(self, track_id):
         self.removed.append(track_id)
@@ -43,8 +54,8 @@ def T(i, isrc=None):
     return Track(id=i, title=f"t{i}", isrc=isrc or f"ISRC{i}")
 
 
-def A(i, n):
-    return Album(id=i, title=f"a{i}", artist="x", num_tracks=n)
+def A(i, n, added_at=None):
+    return Album(id=i, title=f"a{i}", artist="x", num_tracks=n, added_at=added_at)
 
 
 @pytest.fixture
@@ -258,3 +269,72 @@ def test_failure_keeps_finished_albums_and_logs_error(state):
     client.album_calls.clear()
     run_sync(client, state)
     assert client.album_calls == [2]
+
+
+def test_new_tracks_get_the_album_date(state):
+    client = FakeClient({A(1, 2, "2017-01-01T00:00:00.000Z"): [T(1), T(2)]}, saved=[])
+
+    run_sync(client, state)
+
+    assert client.dates == {1: "2017-01-01T00:00:00.000Z", 2: "2017-01-01T00:00:00.000Z"}
+    assert state.undated_tracks() == {}
+
+
+def _synced_without_dates(state):
+    """Tracks added by a sync from before dates existed, then the album date shows up."""
+    client = FakeClient({A(1, 3): [T(1), T(2), T(3)], A(2, 1): [T(4)]}, saved=[T(3)])
+    run_sync(client, state)
+    client.albums = {
+        A(1, 3, "2017-01-01T00:00:00.000Z"): [T(1), T(2), T(3)],
+        A(2, 1, "2018-01-01T00:00:00.000Z"): [T(4)],
+    }
+    return client
+
+
+def test_backdate_redates_only_tracks_the_sync_added(state):
+    client = _synced_without_dates(state)
+    client.dates[3] = "yours"
+
+    report = run_backdate(client, state)
+
+    assert report.tracks == 3
+    assert client.dates == {
+        1: "2017-01-01T00:00:00.000Z",
+        2: "2017-01-01T00:00:00.000Z",
+        3: "yours",
+        4: "2018-01-01T00:00:00.000Z",
+    }
+    assert client.saved_ids() == {1, 2, 3, 4}
+    assert run_backdate(client, state).tracks == 0
+
+
+def test_backdate_dry_run_changes_nothing(state):
+    client = _synced_without_dates(state)
+
+    assert run_backdate(client, state, dry_run=True).tracks == 3
+    assert set(client.dates.values()) == {"now"}
+    assert len(state.undated_tracks()) == 2
+
+
+def test_backdate_leaves_tracks_you_unsaved(state):
+    client = _synced_without_dates(state)
+    client.saved = [t for t in client.saved if t.id != 1]
+
+    report = run_backdate(client, state)
+
+    assert report.skipped_unsaved == 1
+    assert client.saved_ids() == {2, 3, 4}
+
+
+def test_backdate_interrupted_resaves_next_time(state):
+    client = _synced_without_dates(state)
+    client.fail_readd = True
+
+    with pytest.raises(RuntimeError):
+        run_backdate(client, state)
+    assert 1 not in client.saved_ids()  # left unsaved half way
+
+    client.fail_readd = False
+    run_backdate(client, state)
+    assert client.saved_ids() == {1, 2, 3, 4}
+    assert client.dates[1] == "2017-01-01T00:00:00.000Z"

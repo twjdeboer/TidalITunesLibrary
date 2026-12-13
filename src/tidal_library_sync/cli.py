@@ -67,6 +67,33 @@ def cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_backdate(args: argparse.Namespace) -> int:
+    from .client import TidalClient, open_session, save_session
+    from .state import State
+    from .sync import run_backdate
+
+    store = get_store()
+    session = open_session(store)
+    state = State(_state_path(args.state))
+    try:
+        report = run_backdate(
+            TidalClient(session), state, dry_run=args.dry_run, pause=0.5, progress=print
+        )
+    finally:
+        save_session(session, store)
+        state.close()
+    verb = "Would give" if args.dry_run else "Gave"
+    print(
+        f"\n{verb} {report.tracks} tracks on {report.albums} albums their album's date added"
+        + (
+            f" ({report.skipped_unsaved} you unsaved yourself were left alone)."
+            if report.skipped_unsaved
+            else "."
+        )
+    )
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     from .state import State
 
@@ -85,11 +112,12 @@ def cmd_status(args: argparse.Namespace) -> int:
     print("\nRecent runs:")
     for r in s["recent_runs"]:
         flag = " (dry run)" if r["dry_run"] else ""
-        outcome = (
-            f"ERROR {r['error']}"
-            if r["error"]
-            else f"+{r['tracks_added']} / -{r['tracks_removed'] or 0} tracks"
-        )
+        if r["error"]:
+            outcome = f"ERROR {r['error']}"
+        elif r["mode"] == "backdate":
+            outcome = f"{r['tracks_added']} tracks given their album's date"
+        else:
+            outcome = f"+{r['tracks_added']} / -{r['tracks_removed'] or 0} tracks"
         print(
             f"  #{r['run_id']} {r['started_at']} {r['mode']}{flag}: "
             f"{r['albums_checked']} albums checked, {outcome}"
@@ -120,6 +148,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     s.add_argument("--state", help="path of the state database (default: ./data/state.db)")
     s.set_defaults(func=cmd_sync)
+
+    b = sub.add_parser(
+        "backdate", help="give tracks the sync added their album's date added (one-off)"
+    )
+    b.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+    b.add_argument("--state", help="path of the state database")
+    b.set_defaults(func=cmd_backdate)
 
     st = sub.add_parser("status", help="show what has been synced so far")
     st.add_argument("--state", help="path of the state database")

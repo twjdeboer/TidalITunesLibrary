@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS albums (
     artist       TEXT NOT NULL,
     num_tracks   INTEGER NOT NULL,
     status       TEXT NOT NULL CHECK (status IN ('synced', 'unavailable')),
+    saved_at     TEXT,  -- when you saved the album on TIDAL
     checked_at   TEXT NOT NULL
 );
 
@@ -39,6 +40,9 @@ CREATE TABLE IF NOT EXISTS added_tracks (
     added_at        TEXT NOT NULL,
     removed_run_id  INTEGER REFERENCES runs(run_id),
     removed_at      TEXT,
+    -- Date added on TIDAL: 0 = when the sync saved it, 1 = the album's date added,
+    -- -1 = being saved again with the album's date (unfinished if a run stopped).
+    date_set        INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (track_id, run_id)
 );
 
@@ -62,6 +66,8 @@ MIGRATIONS = [
     ("added_tracks", "removed_run_id", "INTEGER REFERENCES runs(run_id)"),
     ("added_tracks", "removed_at", "TEXT"),
     ("runs", "tracks_removed", "INTEGER"),
+    ("albums", "saved_at", "TEXT"),
+    ("added_tracks", "date_set", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
@@ -135,13 +141,15 @@ class State:
         ts = now()
         with self.db:
             self.db.execute(
-                """INSERT INTO albums (album_id, title, artist, num_tracks, status, checked_at)
-                   VALUES (?, ?, ?, ?, ?, ?)
+                """INSERT INTO albums
+                     (album_id, title, artist, num_tracks, status, checked_at, saved_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (album_id) DO UPDATE SET
                      title = excluded.title, artist = excluded.artist,
                      num_tracks = excluded.num_tracks, status = excluded.status,
-                     checked_at = excluded.checked_at""",
-                (album.id, album.title, album.artist, album.num_tracks, status, ts),
+                     checked_at = excluded.checked_at,
+                     saved_at = COALESCE(excluded.saved_at, albums.saved_at)""",
+                (album.id, album.title, album.artist, album.num_tracks, status, ts, album.added_at),
             )
             self.db.execute("DELETE FROM album_tracks WHERE album_id = ?", (album.id,))
             self.db.executemany(
@@ -149,12 +157,41 @@ class State:
                 [(album.id, t.id, t.title, t.isrc) for t in tracks],
             )
             self.db.executemany(
-                "INSERT OR IGNORE INTO added_tracks (track_id, album_id, title, run_id, added_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                [(t.id, album.id, t.title, run_id, ts) for t in added],
+                "INSERT OR IGNORE INTO added_tracks "
+                "(track_id, album_id, title, run_id, added_at, date_set) VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (t.id, album.id, t.title, run_id, ts, int(album.added_at is not None))
+                    for t in added
+                ],
             )
 
     # --- runs -------------------------------------------------------------------
+
+    def undated_tracks(self) -> dict[int, list[tuple[int, bool]]]:
+        """Sync-added tracks still saved with the sync's date instead of the album's.
+
+        Returns {album_id: [(track_id, unfinished), ...]} for albums that are still synced.
+        """
+        rows = self.db.execute(
+            """SELECT t.album_id, t.track_id, MIN(t.date_set) AS date_set
+               FROM added_tracks t JOIN albums a ON a.album_id = t.album_id
+               WHERE t.removed_at IS NULL AND a.status = 'synced'
+               GROUP BY t.album_id, t.track_id
+               HAVING MAX(t.date_set) < 1
+               ORDER BY t.album_id, t.track_id"""
+        ).fetchall()
+        out: dict[int, list[tuple[int, bool]]] = {}
+        for r in rows:
+            out.setdefault(r["album_id"], []).append((r["track_id"], r["date_set"] == -1))
+        return out
+
+    def set_date_state(self, album_id: int, track_ids: Iterable[int], value: int) -> None:
+        with self.db:
+            self.db.executemany(
+                """UPDATE added_tracks SET date_set = ?
+                   WHERE album_id = ? AND track_id = ? AND removed_at IS NULL""",
+                [(value, album_id, t) for t in track_ids],
+            )
 
     def start_run(self, mode: str, dry_run: bool) -> int:
         with self.db:
