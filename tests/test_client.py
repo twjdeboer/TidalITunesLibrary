@@ -27,3 +27,19 @@ def test_pagination_collects_every_page():
 
     assert [t.id for t in tracks] == list(range(75))
     assert req.calls == [0, 30, 60]
+
+
+def test_pagination_refuses_a_short_list():
+    import pytest
+
+    from tidal_library_sync.client import IncompleteListError
+
+    class Truncating(FakeRequest):
+        def map_request(self, path, params):
+            if params["offset"] >= 30:
+                return {"items": [], "totalNumberOfItems": self.total}
+            return super().map_request(path, params)
+
+    session = SimpleNamespace(request=Truncating(total=75), user=SimpleNamespace(id=1))
+    with pytest.raises(IncompleteListError):
+        TidalClient(session).favorite_albums()

@@ -2,7 +2,7 @@ import pytest
 
 from tidal_library_sync.client import Album, AlbumNotFound, Track
 from tidal_library_sync.state import State
-from tidal_library_sync.sync import run_sync
+from tidal_library_sync.sync import MassRemovalRefused, run_sync
 
 
 class FakeClient:
@@ -12,6 +12,7 @@ class FakeClient:
         self.album_calls: list[int] = []
         self.favorite_track_calls = 0
         self.gone: set[int] = set()
+        self.removed: list[int] = []
 
     def favorite_albums(self):
         return list(self.albums)
@@ -29,6 +30,10 @@ class FakeClient:
     def add_favorite_tracks(self, track_ids):
         by_id = {t.id: t for ts in self.albums.values() for t in ts}
         self.saved.extend(by_id[i] for i in track_ids)
+
+    def remove_favorite_track(self, track_id):
+        self.removed.append(track_id)
+        self.saved = [t for t in self.saved if t.id != track_id]
 
     def saved_ids(self):
         return {t.id for t in self.saved}
@@ -109,12 +114,15 @@ def test_album_with_new_tracks_only_adds_the_new_ones(state):
     assert client.saved_ids() == {2, 3}
 
 
-def test_same_recording_on_other_release_counts_as_saved(state):
-    single = Track(id=500, title="single", isrc="SAME")
-    client = FakeClient({A(1, 2): [Track(1, "album ver", "SAME"), T(2)]}, saved=[single])
+def test_same_song_on_two_albums_is_saved_for_each(state):
+    single = Track(id=500, title="song (single)", isrc="SAME")
+    client = FakeClient(
+        {A(1, 1): [Track(1, "song (album)", "SAME")], A(2, 1): [Track(2, "song (live)", "SAME")]},
+        saved=[single],
+    )
 
-    assert run_sync(client, state, dry_run=True).tracks_added == 1
-    assert run_sync(client, state, dry_run=True, match_isrc=False).tracks_added == 2
+    assert run_sync(client, state).tracks_added == 2
+    assert client.saved_ids() == {1, 2, 500}
 
 
 def test_dry_run_changes_nothing(state):
@@ -127,16 +135,95 @@ def test_dry_run_changes_nothing(state):
     assert state.known_albums() == {}
 
 
-def test_unsaved_album_is_forgotten_and_its_tracks_kept(state):
+def test_unsaved_album_removes_the_tracks_it_added(state):
+    loose = T(99)
+    client = FakeClient({A(1, 3): [T(1), T(2), T(3)], A(2, 1): [T(4)]}, saved=[T(2), loose])
+    run_sync(client, state)
+    del client.albums[A(1, 3)]
+
+    report = run_sync(client, state)
+
+    # 1 and 3 were added by the sync; 2 was saved by hand before, 99 is a loose track.
+    assert sorted(client.removed) == [1, 3]
+    assert client.saved_ids() == {2, 4, 99}
+    assert report.removed[0].kept == 1
+    assert set(state.known_albums()) == {2}
+    assert state.summary()["tracks_unsaved_by_tool"] == 2
+
+
+def test_unsaved_album_skips_tracks_already_unsaved_by_hand(state):
+    client = FakeClient({A(1, 2): [T(1), T(2)]}, saved=[])
+    run_sync(client, state)
+    client.saved = [t for t in client.saved if t.id != 1]
+    client.albums.clear()
+
+    run_sync(client, state)
+
+    assert client.removed == [2]
+
+
+def test_resaving_an_album_adds_its_tracks_again(state):
+    client = FakeClient({A(1, 1): [T(1)]}, saved=[])
+    run_sync(client, state)
+    albums = dict(client.albums)
+    client.albums.clear()
+    run_sync(client, state)
+    client.albums.update(albums)
+
+    run_sync(client, state)
+    assert client.saved_ids() == {1}
+
+    client.albums.clear()
+    run_sync(client, state)
+    assert client.saved_ids() == set()
+
+
+def test_dry_run_reports_removals_without_doing_them(state):
     client = FakeClient({A(1, 1): [T(1)]}, saved=[])
     run_sync(client, state)
     client.albums.clear()
 
-    report = run_sync(client, state)
+    report = run_sync(client, state, dry_run=True)
 
-    assert report.albums_removed == 1
+    assert report.tracks_removed == 1
+    assert client.removed == []
+    assert set(state.known_albums()) == {1}
+
+
+def test_mass_removal_is_refused_without_flag(state):
+    client = FakeClient({A(i, 1): [T(i)] for i in range(12)}, saved=[])
+    run_sync(client, state)
+    client.albums.clear()
+
+    with pytest.raises(MassRemovalRefused):
+        run_sync(client, state)
+    assert client.removed == []
+    assert len(client.saved) == 12
+
+    run_sync(client, state, allow_mass_removal=True)
+    assert client.saved == []
+
+
+def test_interrupted_removal_finishes_next_run(state):
+    client = FakeClient({A(1, 2): [T(1), T(2)]}, saved=[])
+    run_sync(client, state)
+    client.albums.clear()
+    original = client.remove_favorite_track
+
+    def flaky(track_id):
+        if track_id == 2:
+            raise RuntimeError("network")
+        original(track_id)
+
+    client.remove_favorite_track = flaky
+    with pytest.raises(RuntimeError):
+        run_sync(client, state)
+    assert set(state.known_albums()) == {1}
+
+    client.remove_favorite_track = original
+    run_sync(client, state)
+    assert client.saved == []
     assert state.known_albums() == {}
-    assert client.saved_ids() == {1}
 
 
 def test_unavailable_album_is_recorded_and_skipped_next_time(state):

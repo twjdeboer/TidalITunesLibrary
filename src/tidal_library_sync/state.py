@@ -28,13 +28,17 @@ CREATE TABLE IF NOT EXISTS album_tracks (
     PRIMARY KEY (album_id, track_id)
 );
 
--- Every track this tool saved to your collection. Kept even if the album is unsaved later.
+-- Every track this tool saved to your collection. When the album is unsaved and the
+-- tool unsaves the track again, removed_at/removed_run_id are filled in; the row stays
+-- as history.
 CREATE TABLE IF NOT EXISTS added_tracks (
-    track_id  INTEGER NOT NULL,
-    album_id  INTEGER NOT NULL,
-    title     TEXT NOT NULL,
-    run_id    INTEGER NOT NULL REFERENCES runs(run_id),
-    added_at  TEXT NOT NULL,
+    track_id        INTEGER NOT NULL,
+    album_id        INTEGER NOT NULL,
+    title           TEXT NOT NULL,
+    run_id          INTEGER NOT NULL REFERENCES runs(run_id),
+    added_at        TEXT NOT NULL,
+    removed_run_id  INTEGER REFERENCES runs(run_id),
+    removed_at      TEXT,
     PRIMARY KEY (track_id, run_id)
 );
 
@@ -48,9 +52,17 @@ CREATE TABLE IF NOT EXISTS runs (
     albums_checked  INTEGER,
     albums_removed  INTEGER,
     tracks_added    INTEGER,
+    tracks_removed  INTEGER,
     error           TEXT
 );
 """
+
+# Columns added after the first release, for databases created before them.
+MIGRATIONS = [
+    ("added_tracks", "removed_run_id", "INTEGER REFERENCES runs(run_id)"),
+    ("added_tracks", "removed_at", "TEXT"),
+    ("runs", "tracks_removed", "INTEGER"),
+]
 
 
 def now() -> str:
@@ -65,6 +77,10 @@ class State:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.executescript(SCHEMA)
+        for table, column, decl in MIGRATIONS:
+            columns = {r["name"] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
 
     def close(self) -> None:
         self.db.close()
@@ -81,9 +97,31 @@ class State:
         ).fetchall()
         return {r["track_id"] for r in rows}
 
-    def forget_albums(self, album_ids: Iterable[int]) -> None:
+    def album(self, album_id: int) -> Album:
+        r = self.db.execute("SELECT * FROM albums WHERE album_id = ?", (album_id,)).fetchone()
+        return Album(
+            id=r["album_id"], title=r["title"], artist=r["artist"], num_tracks=r["num_tracks"]
+        )
+
+    def active_added_tracks(self, album_id: int) -> list[Track]:
+        """Tracks this tool saved for the album and has not unsaved since."""
+        rows = self.db.execute(
+            """SELECT track_id, MIN(title) AS title FROM added_tracks
+               WHERE album_id = ? AND removed_at IS NULL GROUP BY track_id ORDER BY track_id""",
+            (album_id,),
+        ).fetchall()
+        return [Track(id=r["track_id"], title=r["title"], isrc=None) for r in rows]
+
+    def forget_album(self, album_id: int, removed_track_ids: Iterable[int], run_id: int) -> None:
+        """Drop an unsaved album and mark the tracks the tool unsaved for it."""
+        ts = now()
         with self.db:
-            self.db.executemany("DELETE FROM albums WHERE album_id = ?", [(a,) for a in album_ids])
+            self.db.executemany(
+                """UPDATE added_tracks SET removed_at = ?, removed_run_id = ?
+                   WHERE album_id = ? AND track_id = ? AND removed_at IS NULL""",
+                [(ts, run_id, album_id, t) for t in removed_track_ids],
+            )
+            self.db.execute("DELETE FROM albums WHERE album_id = ?", (album_id,))
 
     def record_album(
         self,
@@ -111,7 +149,8 @@ class State:
                 [(album.id, t.id, t.title, t.isrc) for t in tracks],
             )
             self.db.executemany(
-                "INSERT OR IGNORE INTO added_tracks VALUES (?, ?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO added_tracks (track_id, album_id, title, run_id, added_at) "
+                "VALUES (?, ?, ?, ?, ?)",
                 [(t.id, album.id, t.title, run_id, ts) for t in added],
             )
 
@@ -133,13 +172,24 @@ class State:
         albums_checked: int = 0,
         albums_removed: int = 0,
         tracks_added: int = 0,
+        tracks_removed: int = 0,
         error: str | None = None,
     ) -> None:
         with self.db:
             self.db.execute(
                 """UPDATE runs SET finished_at = ?, albums_total = ?, albums_checked = ?,
-                   albums_removed = ?, tracks_added = ?, error = ? WHERE run_id = ?""",
-                (now(), albums_total, albums_checked, albums_removed, tracks_added, error, run_id),
+                   albums_removed = ?, tracks_added = ?, tracks_removed = ?, error = ?
+                   WHERE run_id = ?""",
+                (
+                    now(),
+                    albums_total,
+                    albums_checked,
+                    albums_removed,
+                    tracks_added,
+                    tracks_removed,
+                    error,
+                    run_id,
+                ),
             )
 
     # --- reporting --------------------------------------------------------------
@@ -151,9 +201,12 @@ class State:
             "albums_unavailable": q(
                 "SELECT COUNT(*) FROM albums WHERE status='unavailable'"
             ).fetchone()[0],
-            "tracks_added_total": q("SELECT COUNT(DISTINCT track_id) FROM added_tracks").fetchone()[
-                0
-            ],
+            "tracks_saved_by_tool": q(
+                "SELECT COUNT(DISTINCT track_id) FROM added_tracks WHERE removed_at IS NULL"
+            ).fetchone()[0],
+            "tracks_unsaved_by_tool": q(
+                "SELECT COUNT(DISTINCT track_id) FROM added_tracks WHERE removed_at IS NOT NULL"
+            ).fetchone()[0],
             "recent_runs": [
                 dict(r) for r in q("SELECT * FROM runs ORDER BY run_id DESC LIMIT 5").fetchall()
             ],

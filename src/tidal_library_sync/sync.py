@@ -1,7 +1,13 @@
-"""One-way sync: every track on a saved album ends up in your saved tracks.
+"""Keep saved tracks in step with saved albums.
 
-Saved tracks that are not on any saved album are left alone, and no album is ever
-saved because of a track.
+* Saving an album saves all its tracks.
+* Unsaving an album unsaves the tracks this tool saved for it. Tracks of that album
+  you had already saved yourself before the sync stay saved.
+* Saved tracks that are not on any saved album are left alone, and no album is ever
+  saved because of a track.
+
+Tracks are matched by TIDAL track id. The same song on two albums has two ids, so it
+is saved once per album.
 
 Which albums are looked at:
 
@@ -9,10 +15,6 @@ Which albums are looked at:
   count changed on TIDAL (only their *new* tracks are considered). Already synced
   albums are not re-checked, so a track you unsaved on purpose stays unsaved.
 * full (``--full``): every saved album, every track. Re-saves tracks you removed.
-
-A track counts as already saved if its TIDAL id is in your saved tracks, or (unless
-``match_isrc`` is off) a saved track has the same ISRC, i.e. the same recording from
-another release such as the single.
 """
 
 from __future__ import annotations
@@ -26,6 +28,13 @@ from .state import State
 
 log = logging.getLogger(__name__)
 
+# Unsaving this many albums in one run is more likely a TIDAL hiccup than intent.
+MASS_REMOVAL_LIMIT = 10
+
+
+class MassRemovalRefused(Exception):
+    pass
+
 
 @dataclass
 class AlbumResult:
@@ -35,27 +44,38 @@ class AlbumResult:
 
 
 @dataclass
+class RemovedAlbum:
+    album: Album
+    removed: list[Track] = field(default_factory=list)
+    kept: int = 0  # tracks of this album you had saved yourself
+
+
+@dataclass
 class SyncReport:
     albums_total: int = 0
-    albums_removed: int = 0
     albums: list[AlbumResult] = field(default_factory=list)
+    removed: list[RemovedAlbum] = field(default_factory=list)
 
     @property
     def tracks_added(self) -> int:
         return sum(len(r.added) for r in self.albums)
 
+    @property
+    def tracks_removed(self) -> int:
+        return sum(len(r.removed) for r in self.removed)
+
 
 def plan_albums(
     favorites: list[Album], state: State, full: bool
-) -> tuple[list[tuple[Album, set[int] | None]], set[int]]:
-    """Return (albums to check, album ids to forget).
+) -> tuple[list[tuple[Album, set[int] | None]], list[Album]]:
+    """Return (albums to check, albums no longer saved).
 
     Each album to check comes with the track ids already seen on it (``None`` means
     consider every track).
     """
     known = state.known_albums()
     current_ids = {a.id for a in favorites}
-    removed = set(known) - current_ids
+    removed = [state.album(album_id) for album_id in known if album_id not in current_ids]
 
     todo: list[tuple[Album, set[int] | None]] = []
     for album in favorites:
@@ -73,7 +93,7 @@ def run_sync(
     *,
     full: bool = False,
     dry_run: bool = False,
-    match_isrc: bool = True,
+    allow_mass_removal: bool = False,
     progress: Callable[[str], None] = lambda _msg: None,
 ) -> SyncReport:
     run_id = state.start_run("full" if full else "incremental", dry_run)
@@ -82,50 +102,81 @@ def run_sync(
         favorites = client.favorite_albums()
         report.albums_total = len(favorites)
         todo, removed = plan_albums(favorites, state, full)
-        report.albums_removed = len(removed)
-        if removed and not dry_run:
-            state.forget_albums(removed)
-
         progress(
             f"{len(favorites)} saved albums: {len(todo)} to check, {len(removed)} no longer saved."
         )
-        if todo:
-            _sync_albums(client, state, todo, report, run_id, dry_run, match_isrc, progress)
+        if len(removed) > MASS_REMOVAL_LIMIT and not (allow_mass_removal or dry_run):
+            raise MassRemovalRefused(
+                f"{len(removed)} albums are no longer saved, so their tracks would be unsaved. "
+                f"Check with --dry-run, then rerun with --allow-mass-removal if that is right."
+            )
+
+        if todo or removed:
+            # Only fetched when there is work, which keeps a no-change run to a few requests.
+            saved_ids = {t.id for t in client.favorite_tracks()}
+            _remove_albums(client, state, removed, saved_ids, report, run_id, dry_run, progress)
+            _sync_albums(client, state, todo, saved_ids, report, run_id, dry_run, progress)
     except BaseException as e:
-        state.finish_run(
-            run_id,
-            albums_total=report.albums_total,
-            albums_checked=len(report.albums),
-            albums_removed=report.albums_removed,
-            tracks_added=report.tracks_added,
-            error=f"{type(e).__name__}: {e}",
-        )
+        _finish(state, run_id, report, error=f"{type(e).__name__}: {e}")
         raise
+    _finish(state, run_id, report)
+    return report
+
+
+def _finish(state: State, run_id: int, report: SyncReport, error: str | None = None) -> None:
     state.finish_run(
         run_id,
         albums_total=report.albums_total,
         albums_checked=len(report.albums),
-        albums_removed=report.albums_removed,
+        albums_removed=len(report.removed),
         tracks_added=report.tracks_added,
+        tracks_removed=report.tracks_removed,
+        error=error,
     )
-    return report
+
+
+def _remove_albums(
+    client: LibraryClient,
+    state: State,
+    removed: list[Album],
+    saved_ids: set[int],
+    report: SyncReport,
+    run_id: int,
+    dry_run: bool,
+    progress: Callable[[str], None],
+) -> None:
+    for i, album in enumerate(removed, 1):
+        label = f"[unsaved {i}/{len(removed)}] {album.artist} - {album.title}"
+        ours = state.active_added_tracks(album.id)
+        ours_ids = {t.id for t in ours}
+        # Ones you unsaved by hand already are gone; nothing to do for those.
+        to_remove = [t for t in ours if t.id in saved_ids]
+        kept = len((state.album_track_ids(album.id) & saved_ids) - ours_ids)
+
+        if not dry_run:
+            for t in to_remove:
+                client.remove_favorite_track(t.id)
+            # One transaction after the removals: if the run stops half way, the album
+            # is still in the state and the next run finishes the job.
+            state.forget_album(album.id, ours_ids, run_id)
+        saved_ids.difference_update(t.id for t in to_remove)
+
+        report.removed.append(RemovedAlbum(album, removed=to_remove, kept=kept))
+        verb = "would remove" if dry_run else "removed"
+        extra = f", kept {kept} you saved yourself" if kept else ""
+        progress(f"{label}: {verb} {len(to_remove)} tracks{extra}")
 
 
 def _sync_albums(
     client: LibraryClient,
     state: State,
     todo: list[tuple[Album, set[int] | None]],
+    saved_ids: set[int],
     report: SyncReport,
     run_id: int,
     dry_run: bool,
-    match_isrc: bool,
     progress: Callable[[str], None],
 ) -> None:
-    # Only needed when there is work to do, which keeps a no-change run to a few requests.
-    saved = client.favorite_tracks()
-    saved_ids = {t.id for t in saved}
-    saved_isrcs = {t.isrc for t in saved if t.isrc} if match_isrc else set()
-
     for i, (album, seen) in enumerate(todo, 1):
         label = f"[{i}/{len(todo)}] {album.artist} - {album.title}"
         try:
@@ -141,9 +192,7 @@ def _sync_albums(
         for t in tracks:
             if seen is not None and t.id in seen:
                 continue
-            if t.id in saved_ids or (t.isrc and t.isrc in saved_isrcs):
-                continue
-            if any(m.id == t.id for m in missing):
+            if t.id in saved_ids or any(m.id == t.id for m in missing):
                 continue
             missing.append(t)
 
@@ -151,11 +200,7 @@ def _sync_albums(
             client.add_favorite_tracks([t.id for t in missing])
         if not dry_run:
             state.record_album(album, "synced", tracks, missing, run_id)
-        # Count them as saved for the rest of this run, so a recording on two albums
-        # is only added once.
         saved_ids.update(t.id for t in missing)
-        if match_isrc:
-            saved_isrcs.update(t.isrc for t in missing if t.isrc)
 
         report.albums.append(AlbumResult(album, added=missing))
         verb = "would add" if dry_run else "added"

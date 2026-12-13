@@ -1,9 +1,12 @@
 # TIDAL library sync
 
-Makes sure every track on every album you saved in TIDAL is also in your saved tracks.
+Keeps your saved tracks in TIDAL in step with your saved albums:
 
-It only works one way. A saved track whose album you did not save stays as it is, and
-no album is ever saved because of a track.
+* **Save an album** and all its tracks are saved too.
+* **Unsave an album** and the tracks this tool saved for it are unsaved again. Tracks of
+  that album you had already saved yourself before the sync stay.
+* **Saved tracks without a saved album** are yours: they are never touched, and no
+  album is ever saved because of a track.
 
 ## Setup
 
@@ -25,17 +28,21 @@ uv run tidal-sync status
 | Later runs (default) | Albums saved since the last run, plus albums whose track count changed on TIDAL (only their new tracks). If nothing changed, a run takes a few requests. |
 | `--full` | Every saved album again. This also re-saves tracks you unsaved on purpose. |
 
-* A track counts as already saved if its TIDAL id is in your saved tracks, or if you
-  saved the same recording (same ISRC) from another release, such as the single.
-  Pass `--strict-ids` to match on TIDAL id only.
-* An album you unsave is dropped from the state. The tracks it added stay saved.
+* Tracks are matched by TIDAL track id. The same song on two albums (album, single,
+  live, compilation) has a different id on each, so it is saved once per album.
+* Unsaved albums are handled on the next run: the tracks the tool saved for them are
+  unsaved, the album leaves the state, and the removals stay in the history.
+* If more than 10 albums disappeared since the last run, the sync stops before changing
+  anything, since that is more likely a TIDAL glitch than intent. Check with `--dry-run`,
+  then rerun with `--allow-mass-removal`. The sync also stops if TIDAL returns an
+  incomplete album list, so a glitch can never look like unsaved albums.
 * An album that is no longer on TIDAL is recorded as unavailable and skipped.
 * Progress is written after each album, so an interrupted or rate-limited run continues
   where it stopped next time.
 
 The state is a SQLite database at `data/state.db` (git-ignored; override with `--state`
 or `TIDAL_SYNC_STATE`). It holds every album checked, its track list, every track the
-tool added, and a log of runs. Use `tidal-sync status` for a summary, or open it with
+tool added or later removed, and a log of runs. Use `tidal-sync status` for a summary, or open it with
 `sqlite3 data/state.db`.
 
 ## Secrets

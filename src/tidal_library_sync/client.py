@@ -45,9 +45,14 @@ class LibraryClient(Protocol):
     def favorite_tracks(self) -> list[Track]: ...
     def album_tracks(self, album_id: int) -> list[Track]: ...
     def add_favorite_tracks(self, track_ids: list[int]) -> None: ...
+    def remove_favorite_track(self, track_id: int) -> None: ...
 
 
 class AlbumNotFound(Exception):
+    pass
+
+
+class IncompleteListError(Exception):
     pass
 
 
@@ -63,10 +68,14 @@ class TidalClient:
                 path, params={"limit": PAGE_SIZE, "offset": offset}
             )
             items = page.get("items", [])
+            total = page.get("totalNumberOfItems", 0)
+            if not items and offset < total:
+                # A short list would look like albums you unsaved, and their tracks
+                # would be removed. Stop instead.
+                raise IncompleteListError(f"{path}: got {offset} of {total} items")
             yield from items
             offset += len(items)
-            total = page.get("totalNumberOfItems", 0)
-            if not items or offset >= total:
+            if offset >= total:
                 return
 
     def favorite_albums(self) -> list[Album]:
@@ -100,6 +109,14 @@ class TidalClient:
             batch = [str(t) for t in track_ids[i : i + ADD_BATCH]]
             if not favorites.add_track(batch):
                 raise RuntimeError(f"TIDAL refused to save tracks {batch}")
+
+    def remove_favorite_track(self, track_id: int) -> None:
+        try:
+            ok = self.session.user.favorites.remove_track(str(track_id))
+        except tidalapi.exceptions.ObjectNotFound:
+            return  # already gone
+        if not ok:
+            raise RuntimeError(f"TIDAL refused to unsave track {track_id}")
 
 
 def _track(t: dict) -> Track:

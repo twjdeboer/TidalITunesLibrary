@@ -34,7 +34,7 @@ def cmd_logout(args: argparse.Namespace) -> int:
 def cmd_sync(args: argparse.Namespace) -> int:
     from .client import TidalClient, open_session, save_session
     from .state import State
-    from .sync import run_sync
+    from .sync import MassRemovalRefused, run_sync
 
     store = get_store()
     session = open_session(store)
@@ -45,21 +45,24 @@ def cmd_sync(args: argparse.Namespace) -> int:
             state,
             full=args.full,
             dry_run=args.dry_run,
-            match_isrc=not args.strict_ids,
+            allow_mass_removal=args.allow_mass_removal,
             progress=print,
         )
+    except MassRemovalRefused as e:
+        print(f"\nStopped, nothing changed: {e}")
+        return 2
     finally:
         # TIDAL rotates the refresh token when it refreshes; keep the new one even if
         # the run failed half way, or the next run would be logged out.
         save_session(session, store)
         state.close()
 
-    verb = "Would add" if args.dry_run else "Added"
+    add, remove = ("Would add", "would remove") if args.dry_run else ("Added", "removed")
     unavailable = sum(r.unavailable for r in report.albums)
     print(
-        f"\n{verb} {report.tracks_added} tracks from {len(report.albums)} checked albums "
-        f"({report.albums_total} saved, {unavailable} unavailable, "
-        f"{report.albums_removed} no longer saved)."
+        f"\n{add} {report.tracks_added} tracks from {len(report.albums)} checked albums, "
+        f"{remove} {report.tracks_removed} tracks from {len(report.removed)} unsaved albums "
+        f"({report.albums_total} albums saved, {unavailable} unavailable)."
     )
     return 0
 
@@ -77,11 +80,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"State: {path}")
     print(f"Albums synced:        {s['albums_synced']}")
     print(f"Albums unavailable:   {s['albums_unavailable']}")
-    print(f"Tracks added (total): {s['tracks_added_total']}")
+    print(f"Tracks saved by tool: {s['tracks_saved_by_tool']}")
+    print(f"Tracks it unsaved:    {s['tracks_unsaved_by_tool']}")
     print("\nRecent runs:")
     for r in s["recent_runs"]:
         flag = " (dry run)" if r["dry_run"] else ""
-        outcome = f"ERROR {r['error']}" if r["error"] else f"+{r['tracks_added']} tracks"
+        outcome = (
+            f"ERROR {r['error']}"
+            if r["error"]
+            else f"+{r['tracks_added']} / -{r['tracks_removed'] or 0} tracks"
+        )
         print(
             f"  #{r['run_id']} {r['started_at']} {r['mode']}{flag}: "
             f"{r['albums_checked']} albums checked, {outcome}"
@@ -92,7 +100,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="tidal-sync",
-        description="Save every track of your saved TIDAL albums to your saved tracks.",
+        description="Keep your saved TIDAL tracks in step with your saved albums.",
     )
     p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
     sub = p.add_subparsers(dest="command", required=True)
@@ -102,15 +110,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub.add_parser("logout", help="delete the stored TIDAL tokens").set_defaults(func=cmd_logout)
 
-    s = sub.add_parser("sync", help="save missing album tracks (only what changed since last run)")
+    s = sub.add_parser("sync", help="apply album changes to saved tracks (only what changed)")
     s.add_argument("--full", action="store_true", help="re-check every saved album, not just new")
+    s.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
     s.add_argument(
-        "--dry-run", action="store_true", help="show what would be added, change nothing"
-    )
-    s.add_argument(
-        "--strict-ids",
+        "--allow-mass-removal",
         action="store_true",
-        help="match on TIDAL track id only, not on ISRC (the same recording on another release)",
+        help="go ahead even if more than 10 albums were unsaved since the last run",
     )
     s.add_argument("--state", help="path of the state database (default: ./data/state.db)")
     s.set_defaults(func=cmd_sync)
