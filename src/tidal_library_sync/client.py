@@ -8,6 +8,7 @@ stops the run.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 from collections.abc import Iterator
@@ -35,6 +36,8 @@ class Album:
     # When you saved the album, as an ISO 8601 UTC string ("2017-11-14T21:24:31.000Z").
     # Not part of equality: the same album saved at another time is the same album.
     added_at: str | None = field(default=None, compare=False)
+    # False when TIDAL no longer serves the album (opening it gives an error).
+    available: bool = field(default=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,21 @@ class Track:
     id: int
     title: str
     isrc: str | None
+
+
+@dataclass(frozen=True)
+class SavedTrack:
+    """A track in your saved tracks, with what dedupe needs to choose between copies."""
+
+    id: int
+    title: str
+    version: str | None
+    artist: str
+    isrc: str | None
+    album_id: int
+    album_title: str
+    streamable: bool
+    added_at: str | None  # date added, ISO 8601 UTC
 
 
 class LibraryClient(Protocol):
@@ -92,10 +110,11 @@ class TidalClient:
             albums.append(
                 Album(
                     id=int(a["id"]),
-                    title=a.get("title") or "",
-                    artist=(a.get("artist") or {}).get("name") or "",
+                    title=html.unescape(a.get("title") or ""),
+                    artist=html.unescape((a.get("artist") or {}).get("name") or ""),
                     num_tracks=int(a.get("numberOfTracks") or 0),
                     added_at=to_utc_iso(entry.get("created")),
+                    available=a.get("allowStreaming") is not False,
                 )
             )
         return albums
@@ -104,6 +123,26 @@ class TidalClient:
         return [
             _track(entry["item"]) for entry in self._pages(f"users/{self.user_id}/favorites/tracks")
         ]
+
+    def saved_tracks(self) -> list[SavedTrack]:
+        out = []
+        for entry in self._pages(f"users/{self.user_id}/favorites/tracks"):
+            t = entry["item"]
+            album = t.get("album") or {}
+            out.append(
+                SavedTrack(
+                    id=int(t["id"]),
+                    title=html.unescape(t.get("title") or ""),
+                    version=t.get("version") or None,
+                    artist=html.unescape((t.get("artist") or {}).get("name") or ""),
+                    isrc=t.get("isrc") or None,
+                    album_id=int(album.get("id") or 0),
+                    album_title=html.unescape(album.get("title") or ""),
+                    streamable=bool(t.get("allowStreaming")),
+                    added_at=to_utc_iso(entry.get("created")),
+                )
+            )
+        return out
 
     def album_tracks(self, album_id: int) -> list[Track]:
         try:
@@ -162,6 +201,23 @@ class TidalClient:
                 raise
             if added != set(batch):
                 raise RuntimeError(f"TIDAL kept the old date for {sorted(set(batch) - added)}")
+
+    def remove_favorite_tracks(self, track_ids: list[int]) -> None:
+        for i in range(0, len(track_ids), ADD_BATCH):
+            batch = track_ids[i : i + ADD_BATCH]
+            self._collection("DELETE", [{"id": str(t), "type": "tracks"} for t in batch])
+
+    def remove_favorite_album(self, album_id: int) -> None:
+        try:
+            ok = self.session.user.favorites.remove_album(str(album_id))
+        except tidalapi.exceptions.ObjectNotFound:
+            return
+        if not ok:
+            raise RuntimeError(f"TIDAL refused to unsave album {album_id}")
+
+    def add_favorite_album(self, album_id: int) -> None:
+        if not self.session.user.favorites.add_album(str(album_id)):
+            raise RuntimeError(f"TIDAL refused to save album {album_id}")
 
     def remove_favorite_track(self, track_id: int) -> None:
         try:

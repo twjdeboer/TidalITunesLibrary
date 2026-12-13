@@ -61,6 +61,24 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 """
 
+SCHEMA += """
+-- What dedupe unsaved, with the original date added, so `dedupe --undo` can restore it.
+CREATE TABLE IF NOT EXISTS dedupe_log (
+    run_id       INTEGER NOT NULL REFERENCES runs(run_id),
+    kind         TEXT NOT NULL CHECK (kind IN ('track', 'album')),
+    item_id      INTEGER NOT NULL,
+    title        TEXT NOT NULL,
+    album_id     INTEGER,
+    album_title  TEXT,
+    added_at     TEXT,
+    kept_id      INTEGER,  -- for a track: the copy that was kept
+    reason       TEXT NOT NULL,
+    logged_at    TEXT NOT NULL,
+    undone_at    TEXT,
+    PRIMARY KEY (run_id, kind, item_id)
+);
+"""
+
 # Columns added after the first release, for databases created before them.
 MIGRATIONS = [
     ("added_tracks", "removed_run_id", "INTEGER REFERENCES runs(run_id)"),
@@ -191,6 +209,59 @@ class State:
                 """UPDATE added_tracks SET date_set = ?
                    WHERE album_id = ? AND track_id = ? AND removed_at IS NULL""",
                 [(value, album_id, t) for t in track_ids],
+            )
+
+    # --- dedupe -----------------------------------------------------------------
+
+    def unavailable_album_ids(self) -> set[int]:
+        rows = self.db.execute("SELECT album_id FROM albums WHERE status = 'unavailable'")
+        return {r["album_id"] for r in rows}
+
+    def log_dedupe(
+        self,
+        run_id: int,
+        kind: str,
+        item_id: int,
+        title: str,
+        album_id: int | None,
+        album_title: str | None,
+        added_at: str | None,
+        kept_id: int | None,
+        reason: str,
+    ) -> None:
+        with self.db:
+            self.db.execute(
+                """INSERT OR REPLACE INTO dedupe_log (run_id, kind, item_id, title, album_id,
+                     album_title, added_at, kept_id, reason, logged_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    run_id,
+                    kind,
+                    item_id,
+                    title,
+                    album_id,
+                    album_title,
+                    added_at,
+                    kept_id,
+                    reason,
+                    now(),
+                ),
+            )
+
+    def last_dedupe_run(self) -> int | None:
+        r = self.db.execute("SELECT MAX(run_id) FROM dedupe_log WHERE undone_at IS NULL").fetchone()
+        return r[0]
+
+    def dedupe_log(self, run_id: int) -> list[sqlite3.Row]:
+        return self.db.execute(
+            "SELECT * FROM dedupe_log WHERE run_id = ? AND undone_at IS NULL", (run_id,)
+        ).fetchall()
+
+    def mark_dedupe_undone(self, run_id: int) -> None:
+        with self.db:
+            self.db.execute(
+                "UPDATE dedupe_log SET undone_at = ? WHERE run_id = ? AND undone_at IS NULL",
+                (now(), run_id),
             )
 
     def start_run(self, mode: str, dry_run: bool) -> int:

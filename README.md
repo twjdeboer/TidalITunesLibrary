@@ -45,6 +45,35 @@ or `TIDAL_SYNC_STATE`). It holds every album checked, its track list, every trac
 tool added or later removed, and a log of runs. Use `tidal-sync status` for a summary, or open it with
 `sqlite3 data/state.db`.
 
+## Removing duplicates
+
+Importers such as TuneMyMusic match songs one by one, so the songs of one album can end
+up saved from several TIDAL copies of it, some of which TIDAL no longer serves. After a
+sync saves the complete hearted album, those songs are saved twice.
+
+```bash
+uv run tidal-sync dedupe --dry-run
+uv run tidal-sync dedupe
+uv run tidal-sync sync          # removes tracks the sync added for albums dedupe unsaved
+```
+
+Copies of an album are grouped by artist and album name; deluxe, expanded, special,
+anniversary and similar editions count as the same album, and capitals don't matter.
+Within a group, the same recording (ISRC) saved more than once is a duplicate:
+
+1. Copies on a hearted album that TIDAL still serves are always kept.
+2. Otherwise the best copy is kept: playable, on a working album, the standard rather
+   than the deluxe edition, on the copy of the album with most of your saved tracks.
+3. A hearted album TIDAL no longer serves is unsaved when another hearted copy works.
+4. With both the standard and a deluxe edition hearted, the deluxe one is unsaved.
+5. The same edition hearted twice is only reported: you choose which to unsave.
+
+Songs saved only once, or under a different album name (a single, a compilation), are
+never touched. Hearted albums TIDAL no longer serves, with no working copy, are listed.
+
+Every removal is logged with its original date added. `tidal-sync dedupe --undo` saves
+the latest run's removals again; `--undo RUN` picks a run number from `status`.
+
 ## Secrets
 
 TIDAL logs in with a device link, so there is no password to store, only OAuth tokens.

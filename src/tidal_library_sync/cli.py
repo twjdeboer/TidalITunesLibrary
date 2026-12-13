@@ -94,6 +94,45 @@ def cmd_backdate(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_dedupe(args: argparse.Namespace) -> int:
+    from .client import TidalClient, open_session, save_session
+    from .dedupe import run_dedupe, undo_dedupe
+    from .state import State
+
+    store = get_store()
+    session = open_session(store)
+    state = State(_state_path(args.state))
+    try:
+        client = TidalClient(session)
+        if args.undo is not None:
+            undo_dedupe(client, state, args.undo or None, progress=print)
+            print("Run `tidal-sync sync` to save the tracks of albums that were saved again.")
+            return 0
+        plan = run_dedupe(client, state, dry_run=args.dry_run, progress=print)
+    finally:
+        save_session(session, store)
+        state.close()
+
+    would, unsave = ("Would remove", "unsave") if args.dry_run else ("Removed", "unsaved")
+    twice = sum(bool(g.hearted_twice) for g in plan.groups)
+    print(
+        f"\n{would} {len(plan.removals)} duplicate tracks and {unsave} {len(plan.unsaves)} albums "
+        f"across {len(plan.groups)} albums. {twice} albums are hearted more than once."
+    )
+    if plan.dead_without_alternative:
+        print("\nHearted albums TIDAL no longer serves, with no working copy among your saves:")
+        for a in plan.dead_without_alternative:
+            print(f"  {a.artist} - {a.title} [{a.id}]")
+    if plan.unsaves and not args.dry_run:
+        print(
+            "\nNext: run `tidal-sync sync` to remove the tracks the sync had added for the "
+            "unsaved albums (add --allow-mass-removal if it asks)."
+        )
+    if not args.dry_run and (plan.removals or plan.unsaves):
+        print(f"Changed your mind? `tidal-sync dedupe --undo {plan.run_id}` restores this run.")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     from .state import State
 
@@ -114,6 +153,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         flag = " (dry run)" if r["dry_run"] else ""
         if r["error"]:
             outcome = f"ERROR {r['error']}"
+        elif r["mode"] == "dedupe":
+            outcome = (
+                f"-{r['tracks_removed'] or 0} duplicate tracks, -{r['albums_removed'] or 0} albums"
+            )
         elif r["mode"] == "backdate":
             outcome = f"{r['tracks_added']} tracks given their album's date"
         else:
@@ -155,6 +198,21 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
     b.add_argument("--state", help="path of the state database")
     b.set_defaults(func=cmd_backdate)
+
+    d = sub.add_parser(
+        "dedupe", help="remove duplicate tracks spread over copies of the same album"
+    )
+    d.add_argument("--dry-run", action="store_true", help="show what would change, change nothing")
+    d.add_argument(
+        "--undo",
+        nargs="?",
+        const=0,
+        type=int,
+        metavar="RUN",
+        help="restore what a dedupe run removed (default: latest; `status` lists runs)",
+    )
+    d.add_argument("--state", help="path of the state database")
+    d.set_defaults(func=cmd_dedupe)
 
     st = sub.add_parser("status", help="show what has been synced so far")
     st.add_argument("--state", help="path of the state database")
