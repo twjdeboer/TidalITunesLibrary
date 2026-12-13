@@ -62,7 +62,7 @@ class DedupeClient(Protocol):
     def remove_favorite_tracks(self, track_ids: list[int]) -> None: ...
     def remove_favorite_album(self, album_id: int) -> None: ...
     def add_favorite_tracks(self, track_ids: list[int], added_at: str | None = None) -> None: ...
-    def add_favorite_album(self, album_id: int) -> None: ...
+    def add_favorite_album(self, album_id: int, added_at: str | None = None) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -262,7 +262,7 @@ def undo_dedupe(
     albums = [r for r in rows if r["kind"] == "album"]
     tracks = [r for r in rows if r["kind"] == "track"]
     for r in albums:
-        client.add_favorite_album(r["item_id"])
+        client.add_favorite_album(r["item_id"], r["added_at"])
     by_date: dict[str | None, list[int]] = defaultdict(list)
     for r in tracks:
         by_date[r["added_at"]].append(r["item_id"])

@@ -166,8 +166,9 @@ class FakeClient:
     def add_favorite_tracks(self, track_ids, added_at=None):
         self.readded += [(t, added_at) for t in track_ids]
 
-    def add_favorite_album(self, album_id):
+    def add_favorite_album(self, album_id, added_at=None):
         self.albums.append(H(album_id, "restored"))
+        self.readded_albums = [*getattr(self, "readded_albums", []), (album_id, added_at)]
 
 
 @pytest.fixture
@@ -189,6 +190,7 @@ def test_run_dedupe_applies_logs_and_undoes(state):
     assert [a.id for a in client.albums] == [10]
 
     assert undo_dedupe(client, state) == (1, 2)
+    assert client.readded_albums == [(20, "2017-01-01T00:00:00.000Z")]
     assert sorted(client.readded) == [
         (2, "2017-01-03T00:00:00.000Z"),
         (3, "2017-01-04T00:00:00.000Z"),

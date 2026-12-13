@@ -24,7 +24,7 @@ log = logging.getLogger(__name__)
 
 PAGE_SIZE = 100  # Most TIDAL collection endpoints cap at 100 items per request.
 ADD_BATCH = 50  # Max items per add/remove request on the collection API.
-COLLECTION_PATH = "userCollectionTracks/me/relationships/items"
+COLLECTION_PATH = "userCollection{kind}/me/relationships/items"  # kind: Tracks, Albums
 
 
 @dataclass(frozen=True)
@@ -150,14 +150,14 @@ class TidalClient:
         except tidalapi.exceptions.ObjectNotFound as e:
             raise AlbumNotFound(album_id) from e
 
-    def _collection(self, method: str, items: list[dict]) -> dict:
-        """Add to or remove from your saved tracks through TIDAL's collection API.
+    def _collection(self, method: str, items: list[dict], kind: str = "Tracks") -> dict:
+        """Add to or remove from your saved tracks or albums through TIDAL's collection API.
 
         Unlike the older favourites API, it lets the client set the date added.
         """
         response = self.session.request.request(
             method,
-            COLLECTION_PATH,
+            COLLECTION_PATH.format(kind=kind),
             params={"countryCode": self.session.country_code},
             data=json.dumps({"data": items}),
             headers={
@@ -215,9 +215,14 @@ class TidalClient:
         if not ok:
             raise RuntimeError(f"TIDAL refused to unsave album {album_id}")
 
-    def add_favorite_album(self, album_id: int) -> None:
-        if not self.session.user.favorites.add_album(str(album_id)):
-            raise RuntimeError(f"TIDAL refused to save album {album_id}")
+    def add_favorite_album(self, album_id: int, added_at: str | None = None) -> None:
+        """Heart an album, optionally with a given date added (ISO 8601 UTC)."""
+        meta = {"meta": {"addedAt": added_at}} if added_at else {}
+        body = self._collection("POST", [{"id": str(album_id), "type": "albums", **meta}], "Albums")
+        done = {int(d["id"]) for d in body.get("data", [])}
+        skipped = {int(d["id"]) for d in body.get("meta", {}).get("skipped", [])}
+        if album_id not in done | skipped:
+            raise RuntimeError(f"TIDAL did not save album {album_id}: {body}")
 
     def remove_favorite_track(self, track_id: int) -> None:
         try:
