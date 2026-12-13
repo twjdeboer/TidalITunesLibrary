@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+
+from .credentials import get_store
+
+DEFAULT_STATE = Path(__file__).resolve().parents[2] / "data" / "state.db"
+
+
+def _state_path(arg: str | None) -> Path:
+    return Path(arg or os.environ.get("TIDAL_SYNC_STATE") or DEFAULT_STATE).expanduser()
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    from .client import login
+
+    store = get_store()
+    session = login(store)
+    print(f"Logged in as TIDAL user {session.user.id}. Tokens saved to {store.describe()}.")
+    return 0
+
+
+def cmd_logout(args: argparse.Namespace) -> int:
+    store = get_store()
+    store.clear()
+    print(f"Removed TIDAL tokens from {store.describe()}.")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    from .client import TidalClient, open_session, save_session
+    from .state import State
+    from .sync import run_sync
+
+    store = get_store()
+    session = open_session(store)
+    state = State(_state_path(args.state))
+    try:
+        report = run_sync(
+            TidalClient(session),
+            state,
+            full=args.full,
+            dry_run=args.dry_run,
+            match_isrc=not args.strict_ids,
+            progress=print,
+        )
+    finally:
+        # TIDAL rotates the refresh token when it refreshes; keep the new one even if
+        # the run failed half way, or the next run would be logged out.
+        save_session(session, store)
+        state.close()
+
+    verb = "Would add" if args.dry_run else "Added"
+    unavailable = sum(r.unavailable for r in report.albums)
+    print(
+        f"\n{verb} {report.tracks_added} tracks from {len(report.albums)} checked albums "
+        f"({report.albums_total} saved, {unavailable} unavailable, "
+        f"{report.albums_removed} no longer saved)."
+    )
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from .state import State
+
+    path = _state_path(args.state)
+    if not path.exists():
+        print(f"No sync has run yet (no state at {path}).")
+        return 0
+    state = State(path)
+    s = state.summary()
+    state.close()
+    print(f"State: {path}")
+    print(f"Albums synced:        {s['albums_synced']}")
+    print(f"Albums unavailable:   {s['albums_unavailable']}")
+    print(f"Tracks added (total): {s['tracks_added_total']}")
+    print("\nRecent runs:")
+    for r in s["recent_runs"]:
+        flag = " (dry run)" if r["dry_run"] else ""
+        outcome = f"ERROR {r['error']}" if r["error"] else f"+{r['tracks_added']} tracks"
+        print(
+            f"  #{r['run_id']} {r['started_at']} {r['mode']}{flag}: "
+            f"{r['albums_checked']} albums checked, {outcome}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="tidal-sync",
+        description="Save every track of your saved TIDAL albums to your saved tracks.",
+    )
+    p.add_argument("-v", "--verbose", action="store_true", help="debug logging")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("login", help="log in to TIDAL and store the tokens securely").set_defaults(
+        func=cmd_login
+    )
+    sub.add_parser("logout", help="delete the stored TIDAL tokens").set_defaults(func=cmd_logout)
+
+    s = sub.add_parser("sync", help="save missing album tracks (only what changed since last run)")
+    s.add_argument("--full", action="store_true", help="re-check every saved album, not just new")
+    s.add_argument(
+        "--dry-run", action="store_true", help="show what would be added, change nothing"
+    )
+    s.add_argument(
+        "--strict-ids",
+        action="store_true",
+        help="match on TIDAL track id only, not on ISRC (the same recording on another release)",
+    )
+    s.add_argument("--state", help="path of the state database (default: ./data/state.db)")
+    s.set_defaults(func=cmd_sync)
+
+    st = sub.add_parser("status", help="show what has been synced so far")
+    st.add_argument("--state", help="path of the state database")
+    st.set_defaults(func=cmd_status)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted. Albums finished so far are saved; the next run continues.")
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,29 @@
+from types import SimpleNamespace
+
+from tidal_library_sync.client import TidalClient
+
+
+class FakeRequest:
+    def __init__(self, total):
+        self.total = total
+        self.calls = []
+
+    def map_request(self, path, params):
+        self.calls.append(params["offset"])
+        # Server returns fewer than asked for, to check we advance by what we got.
+        start, n = params["offset"], min(30, self.total - params["offset"])
+        items = [
+            {"created": "x", "item": {"id": i, "title": f"t{i}", "isrc": f"I{i}"}}
+            for i in range(start, start + n)
+        ]
+        return {"items": items, "totalNumberOfItems": self.total}
+
+
+def test_pagination_collects_every_page():
+    req = FakeRequest(total=75)
+    session = SimpleNamespace(request=req, user=SimpleNamespace(id=1))
+
+    tracks = TidalClient(session).favorite_tracks()
+
+    assert [t.id for t in tracks] == list(range(75))
+    assert req.calls == [0, 30, 60]

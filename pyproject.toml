@@ -1,0 +1,36 @@
+[project]
+name = "tidal-library-sync"
+version = "0.1.0"
+description = "Save every track of your saved TIDAL albums to your saved tracks, incrementally."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "tidalapi>=0.9,<0.10",
+    "keyring>=25",
+]
+
+[project.scripts]
+tidal-sync = "tidal_library_sync.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tidal_library_sync"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

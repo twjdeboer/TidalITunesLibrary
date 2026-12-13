@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Local state (sync database). Not secret, but personal and machine-specific.
+data/
+
+# Secrets: never commit these. Tokens live in the OS keychain by default.
+.env
+.env.*
+!.env.example
+*.session.json
+tidal-session*.json
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

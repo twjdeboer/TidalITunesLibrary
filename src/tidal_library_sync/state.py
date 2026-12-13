@@ -1,0 +1,160 @@
+"""SQLite record of what has been synced, so the next run only handles the difference."""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .client import Album, Track
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS albums (
+    album_id     INTEGER PRIMARY KEY,
+    title        TEXT NOT NULL,
+    artist       TEXT NOT NULL,
+    num_tracks   INTEGER NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('synced', 'unavailable')),
+    checked_at   TEXT NOT NULL
+);
+
+-- Track list of each album as last seen, so a changed album only yields its new tracks.
+CREATE TABLE IF NOT EXISTS album_tracks (
+    album_id  INTEGER NOT NULL REFERENCES albums(album_id) ON DELETE CASCADE,
+    track_id  INTEGER NOT NULL,
+    title     TEXT NOT NULL,
+    isrc      TEXT,
+    PRIMARY KEY (album_id, track_id)
+);
+
+-- Every track this tool saved to your collection. Kept even if the album is unsaved later.
+CREATE TABLE IF NOT EXISTS added_tracks (
+    track_id  INTEGER NOT NULL,
+    album_id  INTEGER NOT NULL,
+    title     TEXT NOT NULL,
+    run_id    INTEGER NOT NULL REFERENCES runs(run_id),
+    added_at  TEXT NOT NULL,
+    PRIMARY KEY (track_id, run_id)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    mode            TEXT NOT NULL,
+    dry_run         INTEGER NOT NULL,
+    albums_total    INTEGER,
+    albums_checked  INTEGER,
+    albums_removed  INTEGER,
+    tracks_added    INTEGER,
+    error           TEXT
+);
+"""
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class State:
+    def __init__(self, path: Path | str) -> None:
+        if str(path) != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.executescript(SCHEMA)
+
+    def close(self) -> None:
+        self.db.close()
+
+    # --- albums -----------------------------------------------------------------
+
+    def known_albums(self) -> dict[int, sqlite3.Row]:
+        rows = self.db.execute("SELECT * FROM albums").fetchall()
+        return {r["album_id"]: r for r in rows}
+
+    def album_track_ids(self, album_id: int) -> set[int]:
+        rows = self.db.execute(
+            "SELECT track_id FROM album_tracks WHERE album_id = ?", (album_id,)
+        ).fetchall()
+        return {r["track_id"] for r in rows}
+
+    def forget_albums(self, album_ids: Iterable[int]) -> None:
+        with self.db:
+            self.db.executemany("DELETE FROM albums WHERE album_id = ?", [(a,) for a in album_ids])
+
+    def record_album(
+        self,
+        album: Album,
+        status: str,
+        tracks: list[Track],
+        added: list[Track],
+        run_id: int,
+    ) -> None:
+        """Store an album's outcome in one transaction, so an interrupted run resumes cleanly."""
+        ts = now()
+        with self.db:
+            self.db.execute(
+                """INSERT INTO albums (album_id, title, artist, num_tracks, status, checked_at)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (album_id) DO UPDATE SET
+                     title = excluded.title, artist = excluded.artist,
+                     num_tracks = excluded.num_tracks, status = excluded.status,
+                     checked_at = excluded.checked_at""",
+                (album.id, album.title, album.artist, album.num_tracks, status, ts),
+            )
+            self.db.execute("DELETE FROM album_tracks WHERE album_id = ?", (album.id,))
+            self.db.executemany(
+                "INSERT OR IGNORE INTO album_tracks VALUES (?, ?, ?, ?)",
+                [(album.id, t.id, t.title, t.isrc) for t in tracks],
+            )
+            self.db.executemany(
+                "INSERT OR IGNORE INTO added_tracks VALUES (?, ?, ?, ?, ?)",
+                [(t.id, album.id, t.title, run_id, ts) for t in added],
+            )
+
+    # --- runs -------------------------------------------------------------------
+
+    def start_run(self, mode: str, dry_run: bool) -> int:
+        with self.db:
+            cur = self.db.execute(
+                "INSERT INTO runs (started_at, mode, dry_run) VALUES (?, ?, ?)",
+                (now(), mode, int(dry_run)),
+            )
+        return int(cur.lastrowid)
+
+    def finish_run(
+        self,
+        run_id: int,
+        *,
+        albums_total: int = 0,
+        albums_checked: int = 0,
+        albums_removed: int = 0,
+        tracks_added: int = 0,
+        error: str | None = None,
+    ) -> None:
+        with self.db:
+            self.db.execute(
+                """UPDATE runs SET finished_at = ?, albums_total = ?, albums_checked = ?,
+                   albums_removed = ?, tracks_added = ?, error = ? WHERE run_id = ?""",
+                (now(), albums_total, albums_checked, albums_removed, tracks_added, error, run_id),
+            )
+
+    # --- reporting --------------------------------------------------------------
+
+    def summary(self) -> dict:
+        q = self.db.execute
+        return {
+            "albums_synced": q("SELECT COUNT(*) FROM albums WHERE status='synced'").fetchone()[0],
+            "albums_unavailable": q(
+                "SELECT COUNT(*) FROM albums WHERE status='unavailable'"
+            ).fetchone()[0],
+            "tracks_added_total": q("SELECT COUNT(DISTINCT track_id) FROM added_tracks").fetchone()[
+                0
+            ],
+            "recent_runs": [
+                dict(r) for r in q("SELECT * FROM runs ORDER BY run_id DESC LIMIT 5").fetchall()
+            ],
+        }
