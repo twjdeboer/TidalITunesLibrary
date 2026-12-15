@@ -74,6 +74,21 @@ never touched. Hearted albums TIDAL no longer serves, with no working copy, are 
 Every removal is logged with its original date added. `tidal-sync dedupe --undo` saves
 the latest run's removals again; `--undo RUN` picks a run number from `status`.
 
+## Shuffling the whole collection
+
+TIDAL apps tend to shuffle only the part of a long list they have loaded, so shuffling
+thousands of saved tracks keeps playing the same corner of the library.
+
+```bash
+uv run tidal-sync shuffle               # 500 random tracks into the private playlist "Shuffle all"
+uv run tidal-sync shuffle --size 1000   # a longer one
+```
+
+Play the playlist in order: it is already random, drawn from all your playable saved
+tracks. Each run replaces its contents and remembers what it picked, so successive runs
+work through the whole collection before any track comes back. Deleting the playlist in
+the app is fine; the next run makes a new one. `--name` keeps a separate playlist.
+
 ## Secrets
 
 TIDAL logs in with a device link, so there is no password to store, only OAuth tokens.

@@ -51,3 +51,25 @@ def test_favourites_date_is_converted_to_utc_iso():
     assert to_utc_iso("2017-11-14T21:24:31.000+0000") == "2017-11-14T21:24:31.000Z"
     assert to_utc_iso("2017-11-14T23:24:31.250+0200") == "2017-11-14T21:24:31.250Z"
     assert to_utc_iso(None) is None
+
+
+def test_playlist_edit_is_retried_when_version_is_stale(monkeypatch):
+    import requests
+
+    from tidal_library_sync import client
+
+    monkeypatch.setattr(client.time, "sleep", lambda _s: None)
+    calls = {"action": 0, "reparse": 0}
+
+    class Playlist:
+        def _reparse(self):
+            calls["reparse"] += 1
+
+    def action():
+        calls["action"] += 1
+        if calls["action"] < 3:
+            raise requests.HTTPError(response=SimpleNamespace(status_code=412))
+        return True
+
+    assert client._retry_stale(Playlist(), action) is True
+    assert calls == {"action": 3, "reparse": 2}

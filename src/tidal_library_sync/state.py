@@ -79,6 +79,19 @@ CREATE TABLE IF NOT EXISTS dedupe_log (
 );
 """
 
+SCHEMA += """
+CREATE TABLE IF NOT EXISTS meta (
+    key    TEXT PRIMARY KEY,
+    value  TEXT
+);
+
+-- Tracks the shuffle playlist used in the current round (see shuffle.py).
+CREATE TABLE IF NOT EXISTS shuffle_picked (
+    track_id   INTEGER PRIMARY KEY,
+    picked_at  TEXT NOT NULL
+);
+"""
+
 # Columns added after the first release, for databases created before them.
 MIGRATIONS = [
     ("added_tracks", "removed_run_id", "INTEGER REFERENCES runs(run_id)"),
@@ -209,6 +222,35 @@ class State:
                 """UPDATE added_tracks SET date_set = ?
                    WHERE album_id = ? AND track_id = ? AND removed_at IS NULL""",
                 [(value, album_id, t) for t in track_ids],
+            )
+
+    # --- meta and shuffle --------------------------------------------------------
+
+    def get_meta(self, key: str) -> str | None:
+        r = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return r["value"] if r else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        with self.db:
+            self.db.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) "
+                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def shuffle_picked(self) -> set[int]:
+        return {r["track_id"] for r in self.db.execute("SELECT track_id FROM shuffle_picked")}
+
+    def reset_shuffle(self) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM shuffle_picked")
+
+    def record_shuffle_picks(self, track_ids: Iterable[int]) -> None:
+        ts = now()
+        with self.db:
+            self.db.executemany(
+                "INSERT OR REPLACE INTO shuffle_picked (track_id, picked_at) VALUES (?, ?)",
+                [(t, ts) for t in track_ids],
             )
 
     # --- dedupe -----------------------------------------------------------------

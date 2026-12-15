@@ -11,11 +11,13 @@ from __future__ import annotations
 import html
 import json
 import logging
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Protocol
 
+import requests
 import tidalapi
 
 from .credentials import SecretStore
@@ -24,6 +26,7 @@ log = logging.getLogger(__name__)
 
 PAGE_SIZE = 100  # Most TIDAL collection endpoints cap at 100 items per request.
 ADD_BATCH = 50  # Max items per add/remove request on the collection API.
+PLAYLIST_BATCH = 100  # Max tracks per add-to-playlist request.
 COLLECTION_PATH = "userCollection{kind}/me/relationships/items"  # kind: Tracks, Albums
 
 
@@ -224,6 +227,30 @@ class TidalClient:
         if album_id not in done | skipped:
             raise RuntimeError(f"TIDAL did not save album {album_id}: {body}")
 
+    def ensure_playlist(self, playlist_id: str | None, name: str, description: str) -> str:
+        """Return the id of your playlist ``playlist_id``, or create a private one."""
+        if playlist_id:
+            try:
+                playlist = self.session.playlist(playlist_id)
+                if isinstance(playlist, tidalapi.playlist.UserPlaylist):
+                    return str(playlist.id)
+            except tidalapi.exceptions.ObjectNotFound:
+                pass  # deleted in the app: make a new one
+        playlist = self.session.user.create_playlist(name, description)
+        if playlist.public:
+            playlist.set_playlist_private()
+        return str(playlist.id)
+
+    def replace_playlist_tracks(self, playlist_id: str, track_ids: list[int]) -> None:
+        playlist = self.session.playlist(playlist_id)
+        while playlist.num_tracks:
+            indices = range(min(playlist.num_tracks, PLAYLIST_BATCH // 2))
+            if not _retry_stale(playlist, lambda i=indices: playlist.remove_by_indices(i)):
+                raise RuntimeError(f"TIDAL refused to empty playlist {playlist_id}")
+        for i in range(0, len(track_ids), PLAYLIST_BATCH):
+            batch = [str(t) for t in track_ids[i : i + PLAYLIST_BATCH]]
+            _retry_stale(playlist, lambda b=batch: playlist.add(b))
+
     def remove_favorite_track(self, track_id: int) -> None:
         try:
             ok = self.session.user.favorites.remove_track(str(track_id))
@@ -231,6 +258,22 @@ class TidalClient:
             return  # already gone
         if not ok:
             raise RuntimeError(f"TIDAL refused to unsave track {track_id}")
+
+
+def _retry_stale(playlist, action, attempts: int = 6):
+    """Run a playlist edit, retrying when TIDAL says our playlist version is stale.
+
+    Edits carry the playlist's version (ETag). Right after a change TIDAL can still hand
+    out the old version for a moment, and the next edit then fails with 412.
+    """
+    for attempt in range(attempts):
+        try:
+            return action()
+        except requests.HTTPError as e:
+            if e.response is None or e.response.status_code != 412 or attempt == attempts - 1:
+                raise
+            time.sleep(0.5 * (attempt + 1))
+            playlist._reparse()  # fetch the current version (tidalapi has no public way)
 
 
 def to_utc_iso(created: str | None) -> str | None:

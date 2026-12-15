@@ -133,6 +133,40 @@ def cmd_dedupe(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_shuffle(args: argparse.Namespace) -> int:
+    from .client import TidalClient, open_session, save_session
+    from .shuffle import run_shuffle
+    from .state import State
+
+    store = get_store()
+    session = open_session(store)
+    state = State(_state_path(args.state))
+    try:
+        report = run_shuffle(
+            TidalClient(session),
+            state,
+            size=args.size,
+            name=args.name,
+            dry_run=args.dry_run,
+            progress=print,
+        )
+    finally:
+        save_session(session, store)
+        state.close()
+
+    if args.dry_run:
+        print(f"Would fill {args.name!r} with {len(report.picked)} tracks, starting with:")
+        for t in report.picked[:10]:
+            print(f"  {t.artist} - {t.title}")
+    if report.new_round:
+        print("Every playable track has been in the playlist once: started a new round.")
+    print(
+        f"{report.left_in_round} of {report.playable} playable saved tracks "
+        f"still to come in this round."
+    )
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     from .state import State
 
@@ -213,6 +247,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     d.add_argument("--state", help="path of the state database")
     d.set_defaults(func=cmd_dedupe)
+
+    sh = sub.add_parser(
+        "shuffle", help="refill a private playlist with random tracks from your whole collection"
+    )
+    sh.add_argument("--size", type=int, default=500, help="number of tracks (default: 500)")
+    sh.add_argument("--name", default="Shuffle all", help="playlist name (default: Shuffle all)")
+    sh.add_argument("--dry-run", action="store_true", help="show the picks, change nothing")
+    sh.add_argument("--state", help="path of the state database")
+    sh.set_defaults(func=cmd_shuffle)
 
     st = sub.add_parser("status", help="show what has been synced so far")
     st.add_argument("--state", help="path of the state database")
